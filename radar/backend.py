@@ -17,7 +17,7 @@ import os
 import urllib.error
 import urllib.request
 
-from . import UA, aisa, glasser
+from . import UA, aisa, dataforseo, glasser
 from .aisa import AisaError
 
 LLM_TIMEOUT = aisa.CHAT_TIMEOUT
@@ -44,21 +44,32 @@ def _aisa_key() -> str:
 
 
 def name() -> str:
-    """Who answers the paid data calls this run, for the report: "Glasser + AIsa", "Glasser" or "AIsa"."""
+    """Who answers the paid data calls this run, for the report."""
+    parts = []
+    if dataforseo.key():
+        parts.append("DataForSEO")
     if glasser.key():
-        return "Glasser + AIsa" if _aisa_key() else "Glasser"
-    return "AIsa"
+        parts.append("Glasser")
+    if _aisa_key():
+        parts.append("AIsa")
+    return " + ".join(parts) if parts else "AIsa"
 
 
 def _need_aisa(calls: list[dict]) -> None:
     """A clear error, before anything is bought, when AIsa must answer and there is no AIsa key."""
     if _aisa_key():
         return
+    tools = ", ".join(sorted({c["tool"] for c in calls}))
+    if dataforseo.key() and not glasser.key():
+        raise AisaError(
+            f"no Glasser/AIsa key for non-DataForSEO tool(s) {tools[:120]}: "
+            "set GLASSER_API_KEY or AISA_API_KEY, or skip signals that require them"
+        )
     if glasser.key():
-        tools = ", ".join(sorted({c["tool"] for c in calls}))
         raise AisaError(f"no AIsa key for {tools[:120]}, which Glasser does not sell: set AISA_API_KEY, "
                         "or log in with the AIsa CLI (`aisa login`)")
-    raise AisaError("no key for the paid data: set GLASSER_API_KEY, or AISA_API_KEY (or log in with the AIsa CLI, `aisa login`)")
+    raise AisaError("no key for the paid data: set GLASSER_API_KEY, or AISA_API_KEY "
+                    "(or DATAFORSEO_API_KEY for direct DataForSEO, or log in with the AIsa CLI, `aisa login`)")
 
 
 def call(calls: list[dict]) -> tuple[dict[str, dict], int]:
@@ -66,12 +77,17 @@ def call(calls: list[dict]) -> tuple[dict[str, dict], int]:
     micro-USD). Calls that failed are left out; a request that failed raises an AisaError."""
     if not calls:
         return {}, 0
-    to_glasser = [c for c in calls if glasser.key() and glasser.sells(c["tool"], c.get("arguments") or {})]
-    to_aisa = [c for c in calls if c not in to_glasser]
+    to_dfs = [c for c in calls if dataforseo.key() and dataforseo.sells(c["tool"], c.get("arguments") or {})]
+    rem = [c for c in calls if c not in to_dfs]
+    to_glasser = [c for c in rem if glasser.key() and glasser.sells(c["tool"], c.get("arguments") or {})]
+    to_aisa = [c for c in rem if c not in to_glasser]
     out, cost = {}, 0
-    if to_aisa:                     # first: a missing AIsa key stops the request before Glasser bills any of it
+    if to_aisa:                     # first: a missing AIsa key stops the request before any provider bills the rest
         _need_aisa(to_aisa)
         out, cost = aisa.call(to_aisa)
+    if to_dfs:
+        got, spent = dataforseo.call(to_dfs)
+        out, cost = {**out, **got}, cost + spent
     if to_glasser:
         got, spent = glasser.call(to_glasser)
         out, cost = {**out, **got}, cost + spent
@@ -90,6 +106,8 @@ def call_all(calls: list[dict]) -> tuple[dict[str, dict], int]:
 
 def rest(path: str, task: dict) -> tuple[dict, int]:
     """One DataForSEO live task by its path: (its first result, cost in micro-USD)."""
+    if dataforseo.key():
+        return dataforseo.rest(path, task)
     if glasser.key() and path in glasser.REST:
         return glasser.rest(path, task)
     _need_aisa([{"tool": path}])
